@@ -117,6 +117,8 @@ function setup() {
     assert_json "$result" ".ipv6_enabled" == "true" "IPv6 is enabled"
     # Should have at least one subnet (IPv4 or IPv6)
     assert_json "$result" ".subnets | length" -ge "1" "At least one subnet exists"
+    # the IPv6 subnet is the first one of subnet_pools_v6
+    assert_json "$result" ".subnets[1].subnet" == "fd00::/64" "IPv6 subnet from subnet_pools_v6"
 }
 
 @test "create - check used subnets with subnet in used.subnets" {
@@ -186,6 +188,9 @@ function setup() {
 
     assert "$ipv4_count" == "1" "Expected 1 IPv4 subnet"
     assert "$ipv6_count" == "1" "Expected 1 IPv6 subnet"
+    # first subnet of each pool; the network address of fd10::/8 is fd00::
+    assert_json "$result" ".subnets[0].subnet" == "10.89.0.0/24" "IPv4 subnet from subnet_pools"
+    assert_json "$result" ".subnets[1].subnet" == "fd00::/64" "IPv6 subnet from subnet_pools_v6"
 }
 
 @test "create - ipv6_enabled with ipv4 subnet adds ipv6" {
@@ -196,8 +201,8 @@ function setup() {
     assert_json "$result" ".subnets | length" == "2" "Two subnets created"
     assert_json "$result" ".subnets[0].subnet" == "10.100.0.0/24" "IPv4 subnet matches"
 
-    # Check second subnet is IPv6
-    assert_json "$result" ".subnets[1].subnet" "=~" ":" "Second subnet should be IPv6"
+    # Check second subnet is IPv6, the first one of subnet_pools_v6
+    assert_json "$result" ".subnets[1].subnet" == "fd00::/64" "IPv6 subnet from subnet_pools_v6"
 }
 
 @test "create - ipv6 subnet auto-detects and sets ipv6_enabled" {
