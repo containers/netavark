@@ -25,8 +25,8 @@ use crate::{dns::aardvark::SafeString, network::netlink_netfilter::flush_udp_con
 use ipnet::IpNet;
 use log::{debug, error};
 use netlink_packet_route::link::{
-    BridgeVlanInfoFlags, InfoBridge, InfoData, InfoKind, InfoVeth, LinkAttribute, LinkInfo,
-    LinkMessage,
+    BridgeVlanInfoFlags, InfoBridge, InfoData, InfoKind, InfoVeth, InfoVlan, LinkAttribute,
+    LinkFlags, LinkInfo, LinkMessage, VlanProtocol,
 };
 use netlink_packet_route::AddressFamily;
 use netlink_packet_route::{
@@ -235,8 +235,9 @@ impl driver::NetworkDriver for Bridge<'_> {
         // a dhcp lease.  it will also perform the IP address assignment
         // to the container interface.
         let subnets = if data.ipam.dhcp_enabled {
+            let dhcp_interface = get_dhcp_host_interface(host_sock, data, bridge_index)?;
             let (subnets, dns_servers, domain_name) = get_dhcp_lease(
-                &data.bridge_interface_name,
+                &dhcp_interface,
                 &data.container_interface_name,
                 self.info.netns_path,
                 &container_veth_mac,
@@ -1101,6 +1102,120 @@ fn create_veth_pair<'fd>(
     Ok(mac)
 }
 
+/// Get the name of the host interface the dhcp proxy must use to reach the container network.
+///
+/// Without a vlan this is the bridge. With a vlan, packets sent on the bridge interface end up in
+/// the bridge's own default vlan (PVID), which is only correct if that is the requested vlan.
+/// Otherwise the proxy must use a vlan interface on top of the bridge. As dhcp is only supported
+/// in unmanaged mode, the user owns the host interfaces and we never create or change them here.
+fn get_dhcp_host_interface(
+    host: &mut Socket<NetlinkRoute>,
+    data: &InternalData,
+    bridge_index: u32,
+) -> NetavarkResult<String> {
+    let bridge = &data.bridge_interface_name;
+    let Some(vid) = data.vlan else {
+        return Ok(bridge.clone());
+    };
+
+    match host
+        .get_bridge_vlan_flags(bridge_index, vid)
+        .wrap("get bridge vlan config")?
+    {
+        Some(flags) if flags.contains(BridgeVlanInfoFlags::Pvid) => return Ok(bridge.clone()),
+        Some(flags) if !flags.contains(BridgeVlanInfoFlags::Untagged) => {}
+        _ => {
+            return Err(NetavarkError::msg(format!(
+                "dhcp on vlan {vid} requires the vlan to be tagged on the unmanaged bridge {bridge} itself, add it with \"bridge vlan add dev {bridge} vid {vid} self\""
+            )))
+        }
+    }
+
+    let protocol = get_bridge_vlan_protocol(
+        &host
+            .get_link(LinkID::ID(bridge_index))
+            .wrap("get bridge interface")?,
+    );
+    let links = host
+        .dump_links(&mut vec![])
+        .wrap("get host interfaces for dhcp")?;
+
+    match find_vlan_interface(&links, bridge_index, vid, protocol) {
+        Some((name, true)) => Ok(name.to_string()),
+        Some((name, false)) => Err(NetavarkError::msg(format!(
+            "vlan interface {name} is required for dhcp on vlan {vid} but it is down"
+        ))),
+        None => Err(NetavarkError::msg(format!(
+            "dhcp on vlan {vid} requires an {protocol} vlan interface on the unmanaged bridge {bridge}, create it with \"ip link add link {bridge} name {bridge}.{vid} up type vlan protocol {protocol} id {vid}\""
+        ))),
+    }
+}
+
+/// Get the vlan protocol used by the bridge, defaults to 802.1Q like the kernel.
+fn get_bridge_vlan_protocol(bridge: &LinkMessage) -> VlanProtocol {
+    for attr in &bridge.attributes {
+        let LinkAttribute::LinkInfo(infos) = attr else {
+            continue;
+        };
+        for info in infos {
+            let LinkInfo::Data(InfoData::Bridge(bridge_infos)) = info else {
+                continue;
+            };
+            for bridge_info in bridge_infos {
+                if let InfoBridge::VlanProtocol(protocol) = bridge_info {
+                    return *protocol;
+                }
+            }
+        }
+    }
+    VlanProtocol::Ieee8021Q
+}
+
+/// Find the vlan interface for the given vlan on top of the parent interface.
+/// Returns the interface name and whether the interface is up.
+fn find_vlan_interface(
+    links: &[LinkMessage],
+    parent_index: u32,
+    vid: u16,
+    protocol: VlanProtocol,
+) -> Option<(&str, bool)> {
+    links.iter().find_map(|link| {
+        let mut name = None;
+        let mut parent_matches = false;
+        let mut id_matches = false;
+        let mut protocol_matches = false;
+
+        for attr in &link.attributes {
+            match attr {
+                LinkAttribute::IfName(n) => name = Some(n.as_str()),
+                LinkAttribute::Link(index) => parent_matches = *index == parent_index,
+                // The parent is in another netns so its index has no meaning in this one.
+                LinkAttribute::LinkNetNsId(_) => return None,
+                LinkAttribute::LinkInfo(infos) => {
+                    for info in infos {
+                        if let LinkInfo::Data(InfoData::Vlan(vlan_infos)) = info {
+                            for vlan_info in vlan_infos {
+                                match vlan_info {
+                                    InfoVlan::Id(id) => id_matches = *id == vid,
+                                    InfoVlan::Protocol(p) => protocol_matches = *p == protocol,
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if parent_matches && id_matches && protocol_matches {
+            name.map(|name| (name, link.header.flags.contains(LinkFlags::Up)))
+        } else {
+            None
+        }
+    })
+}
+
 /// Make sure the LinkMessage is of type bridge and if vlan is set also checks
 /// that the bridge has vlan_filtering enabled and if not enables it. Returns
 /// the link id or errors when the link is not a bridge.
@@ -1296,4 +1411,58 @@ pub struct BridgeOptions {
     pub no_default_route: Option<bool>,
     pub vrf: Option<String>,
     pub vlan: Option<u16>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const Q: VlanProtocol = VlanProtocol::Ieee8021Q;
+    const AD: VlanProtocol = VlanProtocol::Ieee8021Ad;
+
+    fn vlan_link(name: &str, parent: u32, vid: u16, protocol: VlanProtocol) -> LinkMessage {
+        let mut link = LinkMessage::default();
+        link.header.flags = LinkFlags::Up;
+        link.attributes = vec![
+            LinkAttribute::IfName(name.to_string()),
+            LinkAttribute::Link(parent),
+            LinkAttribute::LinkInfo(vec![
+                LinkInfo::Kind(InfoKind::Vlan),
+                LinkInfo::Data(InfoData::Vlan(vec![
+                    InfoVlan::Id(vid),
+                    InfoVlan::Protocol(protocol),
+                ])),
+            ]),
+        ];
+        link
+    }
+
+    #[test]
+    fn test_find_vlan_interface() {
+        let links = [
+            vlan_link("other-parent", 3, 40, Q),
+            vlan_link("other-vid", 2, 41, Q),
+            vlan_link("other-protocol", 2, 40, AD),
+            vlan_link("dhcp", 2, 40, Q),
+        ];
+        assert_eq!(find_vlan_interface(&links, 2, 40, Q), Some(("dhcp", true)));
+        assert_eq!(find_vlan_interface(&links[..3], 2, 40, Q), None);
+    }
+
+    #[test]
+    fn test_find_vlan_interface_down() {
+        let mut link = vlan_link("br0.40", 2, 40, Q);
+        link.header.flags = LinkFlags::empty();
+        assert_eq!(
+            find_vlan_interface(&[link], 2, 40, Q),
+            Some(("br0.40", false))
+        );
+    }
+
+    #[test]
+    fn test_find_vlan_interface_parent_in_other_netns() {
+        let mut link = vlan_link("eth0.40", 2, 40, Q);
+        link.attributes.push(LinkAttribute::LinkNetNsId(0));
+        assert_eq!(find_vlan_interface(&[link], 2, 40, Q), None);
+    }
 }

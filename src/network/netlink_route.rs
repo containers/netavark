@@ -16,7 +16,7 @@ use netlink_packet_route::{
     address::AddressMessage,
     link::{
         AfSpecBridge, BridgeVlanInfo, BridgeVlanInfoFlags, InfoBridge, InfoData, InfoKind,
-        LinkAttribute, LinkFlags, LinkInfo, LinkMessage,
+        LinkAttribute, LinkExtentMask, LinkFlags, LinkInfo, LinkMessage,
     },
     route::{RouteAddress, RouteMessage, RouteProtocol, RouteScope, RouteType},
     AddressFamily, RouteNetlinkMessage,
@@ -212,6 +212,39 @@ impl<N: Namespace> Socket<NetlinkRoute, N> {
         let result = self.make_netlink_request(RouteNetlinkMessage::SetLink(msg), NLM_F_ACK)?;
         expect_netlink_result!(result, 0);
         Ok(())
+    }
+
+    /// get the flags of a vlan id configured on the bridge interface itself, None if the
+    /// bridge interface is not a member of that vlan.
+    /// Performs the equivalent of "bridge vlan show dev <bridge> vid <num>"
+    pub fn get_bridge_vlan_flags(
+        &mut self,
+        bridge_id: u32,
+        vid: u16,
+    ) -> NetavarkResult<Option<BridgeVlanInfoFlags>> {
+        let mut msg = LinkMessage::default();
+        msg.header.interface_family = AddressFamily::Bridge;
+        msg.attributes.push(LinkAttribute::ExtMask(vec![
+            LinkExtentMask::BrvlanCompressed,
+        ]));
+
+        // The kernel only reports the vlan info in dumps, so we have to find the bridge ourselves.
+        // This includes all bridges and their ports, use the compressed format as a trunk port with
+        // thousands of vlans would not fit into our receive buffer otherwise.
+        let results = self.make_netlink_request(RouteNetlinkMessage::GetLink(msg), NLM_F_DUMP)?;
+
+        for res in results {
+            let link = match res {
+                RouteNetlinkMessage::NewLink(m) if m.header.index == bridge_id => m,
+                _ => continue,
+            };
+            for attr in link.attributes {
+                if let LinkAttribute::AfSpecBridge(specs) = attr {
+                    return Ok(find_bridge_vlan_flags(&specs, vid));
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn create_addr_msg(link_id: u32, addr: &ipnet::IpNet) -> AddressMessage {
@@ -531,5 +564,59 @@ pub fn parse_create_link_options(msg: &mut LinkMessage, options: CreateLinkOptio
     if let Some(netns) = options.netns {
         msg.attributes
             .push(LinkAttribute::NetNsFd(netns.as_raw_fd()));
+    }
+}
+
+/// Find the flags of the vlan id in the compressed bridge vlan list, where consecutive vlans with
+/// the same flags are reported as a RangeBegin and RangeEnd pair.
+fn find_bridge_vlan_flags(specs: &[AfSpecBridge], vid: u16) -> Option<BridgeVlanInfoFlags> {
+    let range_flags = BridgeVlanInfoFlags::RangeBegin | BridgeVlanInfoFlags::RangeEnd;
+    let mut range_start = None;
+
+    for spec in specs {
+        let AfSpecBridge::VlanInfo(info) = spec else {
+            continue;
+        };
+        if info.flags.contains(BridgeVlanInfoFlags::RangeBegin) {
+            range_start = Some(info.vid);
+            continue;
+        }
+        let start = range_start.take().unwrap_or(info.vid);
+        if (start..=info.vid).contains(&vid) {
+            return Some(info.flags.difference(range_flags));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_find_bridge_vlan_flags() {
+        let untagged = BridgeVlanInfoFlags::Pvid | BridgeVlanInfoFlags::Untagged;
+        let none = BridgeVlanInfoFlags::empty();
+        let specs = [
+            (untagged, 1),
+            (BridgeVlanInfoFlags::RangeBegin, 10),
+            (BridgeVlanInfoFlags::RangeEnd, 20),
+            (none, 40),
+        ]
+        .map(|(flags, vid)| AfSpecBridge::VlanInfo(BridgeVlanInfo { flags, vid }));
+
+        for (vid, expected) in [
+            (1, Some(untagged)),
+            (2, None),
+            (9, None),
+            (10, Some(none)),
+            (15, Some(none)),
+            (20, Some(none)),
+            (21, None),
+            (40, Some(none)),
+            (41, None),
+        ] {
+            assert_eq!(find_bridge_vlan_flags(&specs, vid), expected, "vlan {vid}");
+        }
     }
 }
