@@ -15,13 +15,6 @@ Netavark is a tool for configuring networking for Linux containers. Its features
 * Support for IPv4 and IPv6
 * Support for container DNS resolution via the [aardvark-dns](https://github.com/containers/aardvark-dns) project
 
-## Requires
-
-- [go-md2man](https://github.com/cpuguy83/go-md2man)
-- [Rust](https://www.rust-lang.org/tools/install)
-- [Podman](https://podman.io/docs) 4.0+
-- [protoc](https://grpc.io/docs/protoc-installation/)
-
 ## MSRV (Minimum Supported Rust Version)
 
 v1.88
@@ -30,17 +23,6 @@ We test that Netavark can be build on this Rust version and on some newer versio
 All newer versions should also build, and if they do not, the issue should be
 reported and will be fixed. Older versions are not guaranteed to build and issues
 will not be fixed.
-
-## Build
-
-```console
-$ make
-```
-## Test
-```console
-$ make test
-```
-Also see [./test](./test/README.md) for more information.
 
 ## Communications
 
