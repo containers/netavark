@@ -35,6 +35,14 @@ $ sudo dnf install netavark
 Netavark and Aardvark-dns as rpms which would override the versions provided by
 the official packages.
 
+## openSUSE Users
+Netavark is available as an official openSUSE package and is only meant to be
+used with Podman v4 and newer releases.
+
+```console
+$ sudo zypper install netavark
+```
+
 ## Distro Packagers
 
 The vendored sources for netavark will be attached to each netavark release as
