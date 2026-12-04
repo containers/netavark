@@ -129,6 +129,37 @@ export NETAVARK_FW=nftables
     expected_rc=1 run_in_host_netns ip addr show podman0
 }
 
+@test "$fw_driver - ip table on a kernel without IPv6" {
+    hide_kernel_ipv6
+
+    run_netavark --file ${TESTSDIR}/testfiles/simplebridge.json setup $(get_container_netns_path)
+
+    run_in_host_netns nft list tables
+    assert "$output" == "table ip netavark" "netavark's table is of the ip family, and no inet table is made"
+
+    run_in_host_netns nft list chain ip netavark POSTROUTING
+    assert "${lines[4]}" =~ "ip saddr 10.88.0.0/16 jump nv_53ce4390_10_88_0_0_nm16" "Jump to network chain rule"
+    run_in_host_netns nft list chain ip netavark nv_53ce4390_10_88_0_0_nm16
+    assert "${lines[2]}" =~ "ip daddr 10.88.0.0/16 accept" "Accept subnet daddr rule"
+    assert "${lines[3]}" =~ "ip daddr != 224.0.0.0/4 masquerade" "Masquerade non-multicast daddr rule"
+
+    run_in_host_netns ping -c 1 10.88.0.2
+
+    run_netavark --file ${TESTSDIR}/testfiles/simplebridge.json teardown $(get_container_netns_path)
+
+    # teardown finds the rules in the same table it made them in
+    expected_rc=1 run_in_host_netns nft list chain ip netavark nv_53ce4390_10_88_0_0_nm16
+}
+
+@test "$fw_driver - port forwarding in an ip table on a kernel without IPv6" {
+    hide_kernel_ipv6
+
+    test_port_fw
+
+    run_in_host_netns nft list tables
+    assert "$output" == "table ip netavark" "netavark's table is of the ip family, and no inet table is made"
+}
+
 @test "$fw_driver - bridge with static routes" {
     # add second interface and routes through that interface to test proper teardown
     run_in_container_netns ip link add type dummy
@@ -1334,6 +1365,26 @@ function check_simple_bridge_nftables() {
 
     run_in_host_netns nft list chain inet netavark NETAVARK-ISOLATION-1
     assert "${lines[2]}" =~ "iifname \"podman0\" oifname != \"podman0\" jump NETAVARK-ISOLATION-3" "strict isolation as default chain"
+}
+
+# Hide /proc/sys/net/ipv6 in the host netns' mount namespace, where netavark runs, as on a kernel built without IPv6
+# (no CONFIG_IPV6, and so no CONFIG_NF_TABLES_INET): the rest of /proc/sys/net is bound back over a tmpfs.
+function hide_kernel_ipv6() {
+    run_in_host_netns sh -c '
+        set -e
+        saved=$1
+        mkdir -p "$saved"
+        mount --bind /proc/sys/net "$saved"
+        mount -t tmpfs tmpfs /proc/sys/net
+        for entry in "$saved"/*; do
+            name=${entry##*/}
+            [ "$name" = ipv6 ] && continue
+            if [ -d "$entry" ]; then mkdir "/proc/sys/net/$name"; else touch "/proc/sys/net/$name"; fi
+            mount --bind "$entry" "/proc/sys/net/$name"
+        done
+    ' sh "$NETAVARK_TMPDIR/proc-sys-net"
+    expected_rc=1 run_in_host_netns test -e /proc/sys/net/ipv6
+    run_in_host_netns test -e /proc/sys/net/ipv4/ip_forward
 }
 
 # regression test for https://github.com/containers/netavark/issues/1068
