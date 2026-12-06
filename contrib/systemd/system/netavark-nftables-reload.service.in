@@ -3,13 +3,19 @@ Description=Restore Netavark firewall rules after nftables service is reloaded
 # This ensures our service is always started/restarted along with nftables.
 # It also ensures this service is stopped if nftables is stopped.
 PartOf=nftables.service
+# nftables.service flushes the ruleset on reload too, so restore our rules then as well.
+ReloadPropagatedFrom=nftables.service
 # This ensures nftables has finished starting before we run.
 After=nftables.service
 
 [Service]
 Type=oneshot
+# Stay active after the run, otherwise there is nothing for PartOf= to restart
+# and reloads are not propagated to an inactive unit.
+RemainAfterExit=yes
 # This uses the placeholder, which will be replaced by the Makefile during the build.
 ExecStart=@@NETAVARK@@ firewall-reload
+ExecReload=@@NETAVARK@@ firewall-reload
 
 [Install]
 # This tells systemd that this service should be enabled when nftables is enabled.
