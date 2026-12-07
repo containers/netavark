@@ -53,6 +53,10 @@ function find_unit() {
 
 # Run a command on the stand-in unit, wait (bounded) until the jobs it queued
 # for the test units are done and return what the units logged.
+# systemctl only waits for the job on the stand-in itself, not for the ones
+# propagated to the unit under test. We wait for an empty job list rather than
+# for is-active: the unit is active both before and after a propagated reload,
+# so is-active cannot tell whether that reload has run yet.
 function run_on_standin() {
     : >"$UNIT_LOG"
     "${SYSTEMCTL[@]}" "$1" "$STANDIN"
