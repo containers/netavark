@@ -63,10 +63,10 @@ tower = { version = "0.5.3", features = ["util"] }
 hyper-util = "0.1.22"
 regex = "1.13.2"
 serde_with = "3.25.0"
-chrono = { version = "0.4.45", features = ["serde"] }
+chrono = { version = "0.4.46", features = ["serde"] }
 
 [build-dependencies]
-chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 tonic-prost-build =  { version = "0.14.9" , default-features = false }
 
 [dev-dependencies]
