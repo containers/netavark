@@ -9,7 +9,7 @@ use crate::dhcp_proxy::proxy_conf::DEFAULT_UDS_PATH;
 
 use super::core_utils;
 use super::driver::DriverInfo;
-use crate::network::netlink::Socket;
+use crate::network::netlink::{ContainerNs, Socket};
 use crate::network::netlink_route::{LinkID, NetlinkRoute};
 
 pub type DhcpLeaseInfo = (Vec<NetAddress>, Option<Vec<IpAddr>>, Option<Vec<String>>);
@@ -165,7 +165,10 @@ pub fn release_dhcp_lease(
     Ok(())
 }
 
-pub fn dhcp_teardown(info: &DriverInfo, sock: &mut Socket<NetlinkRoute>) -> NetavarkResult<()> {
+pub fn dhcp_teardown(
+    info: &DriverInfo,
+    sock: &mut Socket<NetlinkRoute, ContainerNs>,
+) -> NetavarkResult<()> {
     let ipam = core_utils::get_ipam_addresses(info.per_network_opts, info.network)?;
     let if_name = info.per_network_opts.interface_name.clone();
 

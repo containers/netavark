@@ -18,12 +18,22 @@ pub trait NetlinkFamily {
 
 const NLMSG_GOODSIZE: usize = 8192;
 
-pub struct Socket<P: NetlinkFamily> {
+/// Marker trait for the Socket so we know it refers to either HostNs or ContainerNs.
+pub trait Namespace {}
+pub struct HostNs;
+pub struct ContainerNs;
+impl Namespace for HostNs {}
+impl Namespace for ContainerNs {}
+pub struct Socket<P: NetlinkFamily, N: Namespace = HostNs> {
     socket: netlink_sys::Socket,
     sequence_number: u32,
     ///  buffer size for reading netlink messages, see NLMSG_GOODSIZE in the kernel
     buffer: [u8; NLMSG_GOODSIZE],
     _protocol: PhantomData<P>,
+
+    /// Marker for host or container namespace, allows functions to specify which netns
+    /// socket they need which then gets enforced at compile time without any runtime overhead.
+    _namespace: PhantomData<N>,
 }
 
 /// get the function name of the currently executed function
@@ -59,11 +69,12 @@ macro_rules! expect_netlink_result {
 }
 pub(crate) use expect_netlink_result;
 
-impl<P> Socket<P>
+impl<P, N> Socket<P, N>
 where
     P: NetlinkFamily,
+    N: Namespace,
 {
-    pub fn new() -> NetavarkResult<Socket<P>> {
+    pub fn new() -> NetavarkResult<Socket<P, N>> {
         let mut socket = wrap!(netlink_sys::Socket::new(P::PROTOCOL), "open")?;
         let addr = &SocketAddr::new(0, 0);
         // Needs to be enabled for dump filtering to work
@@ -76,6 +87,7 @@ where
             sequence_number: 0,
             buffer: [0; 8192],
             _protocol: PhantomData,
+            _namespace: PhantomData,
         })
     }
 
