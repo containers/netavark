@@ -1,12 +1,24 @@
-use clap::{Parser, Subcommand};
-use commands::{setup, teardown};
-use std::process;
+#[cfg(target_os = "linux")]
+use {
+    clap::{Parser, Subcommand},
+    commands::{setup, teardown},
+    netavark::dhcp_proxy::{
+        lib::g_rpc::NetworkConfig,
+        proxy_conf::{DEFAULT_NETWORK_CONFIG, DEFAULT_UDS_PATH},
+    },
+    std::process,
+};
 
-use netavark::dhcp_proxy::lib::g_rpc::NetworkConfig;
-use netavark::dhcp_proxy::proxy_conf::{DEFAULT_NETWORK_CONFIG, DEFAULT_UDS_PATH};
-
+#[cfg(target_os = "linux")]
 pub mod commands;
 
+#[cfg(not(target_os = "linux"))]
+fn main() {
+    eprintln!("netavark-dhcp-proxy-client is only supported on Linux");
+    std::process::exit(1);
+}
+
+#[cfg(target_os = "linux")]
 #[derive(Parser, Debug)]
 #[clap(version = env!("CARGO_PKG_VERSION"))]
 struct Opts {
@@ -21,6 +33,7 @@ struct Opts {
     subcmd: SubCommand,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Subcommand, Debug)]
 enum SubCommand {
     /// Configures the given network namespace with the given configuration.
@@ -31,7 +44,7 @@ enum SubCommand {
     // Version(version::Version),
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[tokio::main]
 // This client assumes you use the default lease directory
 async fn main() -> Result<(), Box<dyn std::error::Error>> {

@@ -76,6 +76,7 @@ mod tests {
     }
 
     // Test commands::setup::ns_checks works correctly
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_ns_checks() {
         assert!(network::validation::ns_checks("src/test/config/setupopts.test.json").is_ok());
