@@ -15,7 +15,7 @@ use super::{
     driver::{DriverInfo, NetworkDriver},
     types,
 };
-use crate::network::netlink::Socket;
+use crate::network::netlink::{ContainerNs, Socket};
 use crate::network::netlink_route::NetlinkRoute;
 
 /// Handle plugin error result by deserializing JsonError and formatting error message.
@@ -105,7 +105,10 @@ impl NetworkDriver for PluginDriver<'_> {
 
     fn setup(
         &self,
-        _netlink_sockets: (&mut Socket<NetlinkRoute>, &mut Socket<NetlinkRoute>),
+        _netlink_sockets: (
+            &mut Socket<NetlinkRoute>,
+            &mut Socket<NetlinkRoute, ContainerNs>,
+        ),
     ) -> NetavarkResult<(types::StatusBlock, Option<AardvarkEntry<'_>>)> {
         let result = self.exec_plugin(true, self.info.netns_path).wrap(format!(
             "plugin {:?} failed",
@@ -118,7 +121,10 @@ impl NetworkDriver for PluginDriver<'_> {
 
     fn teardown(
         &self,
-        _netlink_sockets: (&mut Socket<NetlinkRoute>, Option<&mut Socket<NetlinkRoute>>),
+        _netlink_sockets: (
+            &mut Socket<NetlinkRoute>,
+            Option<&mut Socket<NetlinkRoute, ContainerNs>>,
+        ),
     ) -> NetavarkResult<()> {
         self.exec_plugin(false, self.info.netns_path).wrap(format!(
             "plugin {:?} failed",

@@ -13,7 +13,7 @@ use super::{
     types::{Network, PerNetworkOptions, PortMapping, StatusBlock},
     vlan::Vlan,
 };
-use crate::network::netlink::Socket;
+use crate::network::netlink::{ContainerNs, Socket};
 use crate::network::netlink_route::NetlinkRoute;
 use std::os::unix::fs::PermissionsExt;
 
@@ -40,12 +40,18 @@ pub trait NetworkDriver {
     /// setup the network interfaces/firewall rules for this driver
     fn setup(
         &self,
-        netlink_sockets: (&mut Socket<NetlinkRoute>, &mut Socket<NetlinkRoute>),
+        netlink_sockets: (
+            &mut Socket<NetlinkRoute>,
+            &mut Socket<NetlinkRoute, ContainerNs>,
+        ),
     ) -> NetavarkResult<(StatusBlock, Option<AardvarkEntry<'_>>)>;
     /// teardown the network interfaces/firewall rules for this driver
     fn teardown(
         &self,
-        netlink_sockets: (&mut Socket<NetlinkRoute>, Option<&mut Socket<NetlinkRoute>>),
+        netlink_sockets: (
+            &mut Socket<NetlinkRoute>,
+            Option<&mut Socket<NetlinkRoute, ContainerNs>>,
+        ),
     ) -> NetavarkResult<()>;
 
     /// return the network name

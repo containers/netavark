@@ -20,7 +20,7 @@ use std::path::Path;
 use std::str::FromStr;
 
 use super::netlink;
-use crate::network::netlink::Socket;
+use crate::network::netlink::{ContainerNs, HostNs, Namespace, Socket};
 use crate::network::netlink_route::{LinkID, NetlinkRoute, Route};
 
 use netlink_packet_route::link::LinkAttribute;
@@ -315,16 +315,16 @@ macro_rules! exec_netns {
     }};
 }
 
-pub struct NamespaceOptions {
+pub struct NamespaceOptions<N: Namespace> {
     /// Note we have to return the File object since the fd is only valid
     /// as long as the File object is valid
     pub file: File,
-    pub netlink: Socket<NetlinkRoute>,
+    pub netlink: Socket<NetlinkRoute, N>,
 }
 
 pub fn open_netlink_sockets(
     netns_path: &str,
-) -> NetavarkResult<(NamespaceOptions, NamespaceOptions)> {
+) -> NetavarkResult<(NamespaceOptions<HostNs>, NamespaceOptions<ContainerNs>)> {
     let netns = open_netlink_socket(netns_path).wrap("open container netns")?;
     let hostns = open_netlink_socket("/proc/self/ns/net").wrap("open host netns")?;
 
@@ -332,7 +332,7 @@ pub fn open_netlink_sockets(
     let netns_sock = exec_netns!(
         hostns.as_fd(),
         netns.as_fd(),
-        netlink::Socket::<NetlinkRoute>::new().wrap("netns netlink socket")
+        netlink::Socket::<NetlinkRoute, ContainerNs>::new().wrap("netns netlink socket")
     )?;
 
     Ok((
@@ -349,7 +349,7 @@ pub fn open_netlink_sockets(
 
 /// Open the host netlink socket. Used during teardown when the
 /// container network namespace is no longer available.
-pub fn open_host_netlink_socket() -> NetavarkResult<NamespaceOptions> {
+pub fn open_host_netlink_socket() -> NetavarkResult<NamespaceOptions<HostNs>> {
     let hostns = open_netlink_socket("/proc/self/ns/net").wrap("open host netns")?;
     let host_socket = netlink::Socket::<NetlinkRoute>::new().wrap("host netlink socket")?;
     Ok(NamespaceOptions {
@@ -361,13 +361,13 @@ pub fn open_host_netlink_socket() -> NetavarkResult<NamespaceOptions> {
 /// Open the container netns netlink socket, given an already-opened host ns.
 pub fn open_netns_netlink_socket(
     netns_path: &str,
-    hostns: &NamespaceOptions,
-) -> NetavarkResult<NamespaceOptions> {
+    hostns: &NamespaceOptions<HostNs>,
+) -> NetavarkResult<NamespaceOptions<ContainerNs>> {
     let netns = open_netlink_socket(netns_path).wrap("open container netns")?;
     let netns_sock = exec_netns!(
         hostns.file.as_fd(),
         netns.as_fd(),
-        netlink::Socket::<NetlinkRoute>::new().wrap("netns netlink socket")
+        netlink::Socket::<NetlinkRoute, ContainerNs>::new().wrap("netns netlink socket")
     )?;
     Ok(NamespaceOptions {
         file: netns,
@@ -380,7 +380,7 @@ fn open_netlink_socket(netns_path: &str) -> NetavarkResult<File> {
 }
 
 pub fn add_default_routes(
-    sock: &mut Socket<NetlinkRoute>,
+    sock: &mut Socket<NetlinkRoute, ContainerNs>,
     gws: &[ipnet::IpNet],
     metric: Option<u32>,
 ) -> NetavarkResult<()> {

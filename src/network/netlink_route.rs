@@ -7,7 +7,7 @@ use crate::{
     error::{NetavarkError, NetavarkResult},
     network::{
         constants,
-        netlink::{expect_netlink_result, function, NetlinkFamily, Socket},
+        netlink::{expect_netlink_result, function, Namespace, NetlinkFamily, Socket},
     },
 };
 use log::info;
@@ -96,7 +96,7 @@ impl NetlinkFamily for NetlinkRoute {
     type Message = RouteNetlinkMessage;
 }
 
-impl Socket<NetlinkRoute> {
+impl<N: Namespace> Socket<NetlinkRoute, N> {
     pub fn get_link(&mut self, id: LinkID) -> NetavarkResult<LinkMessage> {
         let mut msg = LinkMessage::default();
 
