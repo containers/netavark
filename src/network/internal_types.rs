@@ -24,6 +24,9 @@ pub struct SetupNetwork {
     pub network_hash_name: String,
     /// isolation determines whether the network can communicate with others outside of its interface
     pub isolation: IsolateOption,
+    /// filter unsolicited forwarded ingress to this bridge
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ingress_filter: bool,
     /// port used for the dns server
     pub dns_port: u16,
     /// whether the network is internal, only DNS firewall rules are applied for these networks

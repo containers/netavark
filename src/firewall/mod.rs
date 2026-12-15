@@ -29,6 +29,11 @@ pub trait FirewallDriver {
 
     /// Return the name of the driver.
     fn driver_name(&self) -> &str;
+
+    /// Return whether the driver can filter unsolicited forwarded bridge ingress.
+    fn supports_ingress_filter(&self) -> bool {
+        false
+    }
 }
 
 /// Same as FirewallDriver, just with async setup and teardown methods.

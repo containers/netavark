@@ -107,6 +107,8 @@ export NETAVARK_FW=nftables
     run_in_host_netns ping -c 1 10.88.0.2
 
     check_simple_bridge_nftables
+    run_in_host_netns nft list chain inet netavark NETAVARK-ISOLATION-1
+    assert "$output" "!~" 'netavark bridge ingress filter' "ingress filtering is opt-in"
 
     run_netavark --file ${TESTSDIR}/testfiles/simplebridge.json teardown $(get_container_netns_path)
 
@@ -127,6 +129,103 @@ export NETAVARK_FW=nftables
 
     # bridge should be removed on teardown
     expected_rc=1 run_in_host_netns ip addr show podman0
+}
+
+@test "$fw_driver - opt-in bridge ingress filter" {
+    local rootless=false
+    local config="$NETAVARK_TMPDIR/ingress.json"
+    local second="$NETAVARK_TMPDIR/ingress-second.json"
+    local source="${TESTSDIR}/testfiles/simplebridge.json"
+    local filter_count='[.nftables[].rule | select(.comment == "netavark bridge ingress filter")] | length'
+
+    jq '.network_info.podman1.options.ingress_filter = "true" |
+        .network_info.podman1.dns_enabled = false |
+        .port_mappings = [{
+            "host_ip": "", "host_port": 38080, "container_port": 8080,
+            "protocol": "tcp", "range": 1
+        }]' \
+        "${TESTSDIR}/testfiles/dualstack-bridge.json" >"$config"
+    jq 'del(.port_mappings) | .container_id = "ingress-second" |
+        .networks.podman1.static_ips = ["10.89.3.3", "fd10:88:a::3"]' "$config" >"$second"
+
+    expected_rc=1 run_netavark --firewall-driver none --file "$config" setup "$(get_container_netns_path)"
+    assert_json ".error" "ingress_filter requires the nftables firewall driver"
+
+    run_netavark --file "$config" setup "$(get_container_netns_path)"
+    create_container_ns
+    run_netavark --file "$second" setup "$(get_container_netns_path 1)"
+
+    run_in_host_netns nft list chain inet netavark NETAVARK-ISOLATION-1
+    assert "$output" =~ 'oifname "podman1" iifname != "podman1" jump NETAVARK-INGRESS' "filter forwarded traffic entering this bridge"
+    run_in_host_netns nft list chain inet netavark NETAVARK-INGRESS
+    assert "${lines[2]}" =~ 'ct state established,related return' "allow established and related traffic through the filter"
+    assert "${lines[3]}" =~ 'ct state new ct status dnat return' "allow destination-translated connections through the filter"
+    assert "${lines[4]}" =~ '^[[:space:]]*drop$' "drop remaining traffic"
+    run_in_host_netns nft list chain inet netavark FORWARD
+    assert "${lines[4]}" =~ 'ct mark & 0x00001000 == 0x00001000 accept' "accept published traffic before filtering ingress"
+    assert "${lines[5]}" =~ 'jump NETAVARK-ISOLATION-1' "filter before evaluating per-subnet forwarding"
+    run_in_host_netns nft -j list chain inet netavark NETAVARK-ISOLATION-1
+    assert_json "$filter_count" 1 "shared bridge has one ingress filter"
+    run_in_container_netns ping -w 2 -c 1 10.89.3.3
+    run_in_container_netns ping -w 2 -c 1 fd10:88:a::3
+
+    create_container_ns
+    run_netavark --file "$source" setup "$(get_container_netns_path 2)"
+    run_in_container_netns 2 "$NETAVARK_CONNECTION_TESTER" --tcp \
+        "$(get_container_netns_path)" 10.88.0.1:38080 8080 <<<"published port"
+    assert "${lines[1]}" == "Message: published port" "published port works across bridges"
+    run_netavark --file "$source" teardown "$(get_container_netns_path 2)"
+
+    # Test an administrator's forward from an external interface, with bridge
+    # isolation still active on the destination network.
+    run_in_host_netns ip link add ext0 type veth peer name eth0 netns "${CONTAINER_NS_PIDS[2]}"
+    run_in_host_netns ip addr add 192.0.2.1/24 dev ext0
+    run_in_host_netns ip -6 addr add fd10:1580::1/64 dev ext0 nodad
+    run_in_host_netns ip link set ext0 up
+    run_in_container_netns 2 ip addr add 192.0.2.2/24 dev eth0
+    run_in_container_netns 2 ip -6 addr add fd10:1580::2/64 dev eth0 nodad
+    run_in_container_netns 2 ip link set eth0 up
+
+    # The external endpoint has no route back to the bridge subnets, so
+    # successful round trips depend on outbound masquerading.
+    run_in_container_netns ping -w 2 -c 1 192.0.2.2
+    run_in_container_netns ping -w 2 -c 1 fd10:1580::2
+
+    # Give the external endpoint a route to the bridge. New forwarded
+    # traffic should still be dropped by the enabled ingress filter.
+    run_in_container_netns 2 ip route add 10.89.3.0/24 via 192.0.2.1
+    run_in_container_netns 2 ip -6 route add fd10:88:a::/64 via fd10:1580::1
+    expected_rc=1 run_in_container_netns 2 ping -w 1 -c 1 10.89.3.2
+    expected_rc=1 run_in_container_netns 2 ping -w 1 -c 1 fd10:88:a::2
+
+    run_in_host_netns nft -f - <<'EOF'
+table ip admin_forward {
+    chain prerouting {
+        type nat hook prerouting priority dstnat;
+        ip daddr 192.0.2.1 tcp dport 38081 dnat to 10.89.3.3:8081
+    }
+}
+EOF
+    run_in_host_netns nft list chain ip admin_forward prerouting
+    assert "$output" =~ 'dnat to 10\.89\.3\.3:8081' "administrator DNAT is installed"
+    run_in_container_netns 2 "$NETAVARK_CONNECTION_TESTER" --tcp \
+        "$(get_container_netns_path 1)" 192.0.2.1:38081 8081 <<<"administrator forward"
+    assert "${lines[1]}" == "Message: administrator forward" "manual DNAT works through the filter"
+    run_in_host_netns nft delete table ip admin_forward
+    run_in_host_netns ip link del ext0
+
+    run_in_host_netns nft flush ruleset
+    run_netavark firewall-reload
+    run_in_host_netns nft -j list chain inet netavark NETAVARK-ISOLATION-1
+    assert_json "$filter_count" 1 "firewall reload restores the filter"
+
+    run_netavark --file "$second" teardown "$(get_container_netns_path 1)"
+    run_in_host_netns nft -j list chain inet netavark NETAVARK-ISOLATION-1
+    assert_json "$filter_count" 1 "filter remains while another container uses the bridge"
+
+    run_netavark --file "$config" teardown "$(get_container_netns_path)"
+    run_in_host_netns nft -j list chain inet netavark NETAVARK-ISOLATION-1
+    assert_json "$filter_count" 0 "last teardown removes the filter"
 }
 
 @test "$fw_driver - bridge with static routes" {
