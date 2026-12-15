@@ -3,6 +3,7 @@ extern crate serde;
 extern crate serde_json;
 
 pub mod commands;
+#[cfg(target_os = "linux")]
 pub mod dhcp_proxy;
 pub mod dns;
 pub mod error;
