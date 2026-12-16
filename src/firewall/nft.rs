@@ -15,6 +15,8 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
 use std::ops::Deref;
+use std::path::Path;
+use std::sync::OnceLock;
 
 const TABLENAME: &str = "netavark";
 
@@ -49,6 +51,39 @@ const FILTERPRIO: i32 = 0;
 
 const IPV4_LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
+/// The family of netavark's table, and of every chain and rule in it.
+///
+/// It is `inet`, which serves IPv4 and IPv6 alike, wherever it can be. The
+/// `inet` family needs CONFIG_NF_TABLES_INET, which depends on CONFIG_IPV6, so
+/// on a kernel built without IPv6 no `inet` table can be made, and it is `ip`:
+/// there every network and address is IPv4, and so is every rule. Whether the
+/// kernel has IPv6 is read once, from /proc/sys/net/ipv6; it is fixed by the
+/// kernel's configuration, so setup and teardown always agree on the family.
+fn table_family() -> types::NfFamily {
+    static FAMILY: OnceLock<types::NfFamily> = OnceLock::new();
+    *FAMILY.get_or_init(|| family_for_kernel(Path::new("/proc/sys/net/ipv6").exists()))
+}
+
+fn family_for_kernel(has_ipv6: bool) -> types::NfFamily {
+    if has_ipv6 {
+        types::NfFamily::INet
+    } else {
+        types::NfFamily::IP
+    }
+}
+
+/// The table's family as nft names it on its command line.
+fn table_family_name() -> &'static str {
+    family_name(table_family())
+}
+
+fn family_name(family: types::NfFamily) -> &'static str {
+    match family {
+        types::NfFamily::IP => "ip",
+        _ => "inet",
+    }
+}
+
 pub struct Nftables {
     dbus_ctx: Option<DbusContext>,
 }
@@ -69,7 +104,7 @@ impl firewall::FirewallDriver for Nftables {
 
         // Overall table
         batch.add(schema::NfListObject::Table(schema::Table {
-            family: types::NfFamily::INet,
+            family: table_family(),
             name: Cow::Borrowed(TABLENAME),
             ..schema::Table::default()
         }));
@@ -1337,7 +1372,7 @@ fn get_dnat_rules_for_addr_family<'a>(
 /// Make a DNAT rule to allow DNS traffic to a DNS server on a non-standard port (53 -> actual port).
 fn make_dns_dnat_rule(dns_ip: &IpAddr, dns_port: u16) -> schema::NfListObject<'_> {
     let rule = schema::Rule {
-        family: types::NfFamily::INet,
+        family: table_family(),
         table: Cow::Borrowed(TABLENAME),
         chain: Cow::Borrowed(DNATCHAIN),
         expr: Cow::Owned(vec![
@@ -1385,10 +1420,10 @@ fn get_jump_action(target: Cow<str>) -> stmt::Statement {
 }
 
 /// Create an instruction to make a basic chain (no hooks, no priority).
-/// Chain is always inet, always in our overall netavark table.
+/// Chain is always in our overall netavark table, of its family.
 fn make_basic_chain(name: Cow<str>) -> schema::NfListObject {
     schema::NfListObject::Chain(schema::Chain {
-        family: types::NfFamily::INet,
+        family: table_family(),
         table: Cow::Borrowed(TABLENAME),
         name,
         ..schema::Chain::default()
@@ -1404,7 +1439,7 @@ fn make_complex_chain(
     priority: i32,
 ) -> schema::NfListObject<'_> {
     schema::NfListObject::Chain(schema::Chain {
-        family: types::NfFamily::INet,
+        family: table_family(),
         table: Cow::Borrowed(TABLENAME),
         name: Cow::Borrowed(name),
         _type: Some(chain_type),
@@ -1421,7 +1456,7 @@ fn make_rule<'a>(
     conditions: Cow<'a, [stmt::Statement<'a>]>,
 ) -> schema::NfListObject<'a> {
     schema::NfListObject::Rule(schema::Rule {
-        family: types::NfFamily::INet,
+        family: table_family(),
         table: Cow::Borrowed(TABLENAME),
         chain,
         expr: conditions,
@@ -1522,8 +1557,10 @@ fn get_chain<'a>(base_rules: &schema::Nftables<'a>, chain: &str) -> Option<schem
 }
 
 fn get_netavark_rules() -> Result<schema::Nftables<'static>, helper::NftablesError> {
-    match helper::get_current_ruleset_with_args(None::<&str>, ["list", "table", "inet", TABLENAME])
-    {
+    match helper::get_current_ruleset_with_args(
+        None::<&str>,
+        ["list", "table", table_family_name(), TABLENAME],
+    ) {
         Ok(rules) => Ok(rules),
         Err(err) => match err {
             helper::NftablesError::NftFailed {
@@ -1546,5 +1583,18 @@ fn get_netavark_rules() -> Result<schema::Nftables<'static>, helper::NftablesErr
 
             err => Err(err),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_family_follows_kernel_ipv6() {
+        assert_eq!(family_for_kernel(true), types::NfFamily::INet);
+        assert_eq!(family_for_kernel(false), types::NfFamily::IP);
+        assert_eq!(family_name(family_for_kernel(true)), "inet");
+        assert_eq!(family_name(family_for_kernel(false)), "ip");
     }
 }
