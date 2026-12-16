@@ -13,6 +13,7 @@ pub const DRIVER_IPVLAN: &str = "ipvlan";
 pub const DRIVER_MACVLAN: &str = "macvlan";
 
 pub const OPTION_ISOLATE: &str = "isolate";
+pub const OPTION_INGRESS_FILTER: &str = "ingress_filter";
 pub const ISOLATE_OPTION_TRUE: &str = "true";
 pub const ISOLATE_OPTION_FALSE: &str = "false";
 pub const ISOLATE_OPTION_STRICT: &str = "strict";
@@ -47,6 +48,7 @@ pub const VALID_BRIDGE_OPTS: &[&str] = &[
     OPTION_MODE,
     OPTION_MTU,
     OPTION_ISOLATE,
+    OPTION_INGRESS_FILTER,
     OPTION_METRIC,
     OPTION_NO_DEFAULT_ROUTE,
     OPTION_VRF,

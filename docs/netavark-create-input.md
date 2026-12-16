@@ -27,6 +27,18 @@ The `network` object contains the network configuration.
 | `network_dns_servers` | Array of IP addresses for DNS servers used by aardvark-dns. | No |
 | `labels` | Key-value map of labels associated with the network. | No |
 
+### Managed bridge ingress filtering
+
+Set `"ingress_filter": "true"` in a managed bridge's `network.options` to
+drop unsolicited IPv4 and IPv6 traffic forwarded into the bridge from other
+interfaces. The filter requires the nftables firewall driver. It permits
+established and related traffic, traffic within the bridge, and connections
+forwarded by a destination NAT rule. This includes Netavark port publications
+and forwards configured by the administrator. The host firewall and
+bridge isolation rules still apply. The setting defaults to
+`false`, which leaves direct routed ingress subject to the host firewall and
+the network's isolation settings.
+
 ## Used Fields
 
 The `used` object contains information about resources that are already in use and should be avoided.

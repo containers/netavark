@@ -28,6 +28,8 @@ const MASKCHAIN: &str = "NETAVARK-HOSTPORT-SETMARK";
 const ISOLATION1CHAIN: &str = "NETAVARK-ISOLATION-1";
 const ISOLATION2CHAIN: &str = "NETAVARK-ISOLATION-2";
 const ISOLATION3CHAIN: &str = "NETAVARK-ISOLATION-3";
+const INGRESSCHAIN: &str = "NETAVARK-INGRESS";
+const INGRESS_FILTER_COMMENT: &str = "netavark bridge ingress filter";
 
 const CT_MARK_NAME: Cow<'_, str> = Cow::Borrowed("mark");
 
@@ -62,6 +64,10 @@ pub fn new(
 impl firewall::FirewallDriver for Nftables {
     fn driver_name(&self) -> &str {
         firewall::NFTABLES
+    }
+
+    fn supports_ingress_filter(&self) -> bool {
+        true
     }
 
     fn setup_network(&self, network_setup: internal_types::SetupNetwork) -> NetavarkResult<()> {
@@ -320,12 +326,15 @@ impl firewall::FirewallDriver for Nftables {
         }
 
         let match_our_bridge = get_rule_matcher_bridge(&network_setup.bridge_name);
+        let match_our_isolation = |rule: &schema::Rule| {
+            match_our_bridge(rule) && rule.comment.as_deref() != Some(INGRESS_FILTER_COMMENT)
+        };
 
         if network_setup.internal {
             // Internal networks must never forward to or from other interfaces.
             // The per-bridge forwarding sysctl is not enough: the kernel ignores
             // per-interface IPv6 forwarding once net.ipv6.conf.all.forwarding=1.
-            if get_matching_rules_in_chain(&existing_rules, ISOLATION1CHAIN, &match_our_bridge)
+            if get_matching_rules_in_chain(&existing_rules, ISOLATION1CHAIN, match_our_isolation)
                 .is_empty()
             {
                 // NETAVARK-ISOLATION-1: iifname <bridge> oifname != <bridge> drop
@@ -375,7 +384,7 @@ impl firewall::FirewallDriver for Nftables {
             } else {
                 ISOLATION2CHAIN
             };
-            if get_matching_rules_in_chain(&existing_rules, ISOLATION1CHAIN, &match_our_bridge)
+            if get_matching_rules_in_chain(&existing_rules, ISOLATION1CHAIN, match_our_isolation)
                 .is_empty()
             {
                 batch.add(make_rule(
@@ -409,7 +418,7 @@ impl firewall::FirewallDriver for Nftables {
             }
 
             // NETAVARK-ISOLATION-2: oifname == <bridgename> drop
-            if get_matching_rules_in_chain(&existing_rules, ISOLATION2CHAIN, match_our_bridge)
+            if get_matching_rules_in_chain(&existing_rules, ISOLATION2CHAIN, &match_our_bridge)
                 .is_empty()
             {
                 batch.add(make_rule(
@@ -424,7 +433,7 @@ impl firewall::FirewallDriver for Nftables {
             // No isolation: insert a rule at position 1 in ISOLATION3 to drop traffic.
             // Do this to make sure the jump from ISOLATION3 to ISOLATION2 below is always the last thing in the chain.
             // NETAVARK-ISOLATION-3: oifname == <bridgename> drop
-            if get_matching_rules_in_chain(&existing_rules, ISOLATION3CHAIN, match_our_bridge)
+            if get_matching_rules_in_chain(&existing_rules, ISOLATION3CHAIN, &match_our_bridge)
                 .is_empty()
             {
                 batch.add_cmd(schema::NfCmd::Insert(make_rule(
@@ -450,6 +459,21 @@ impl firewall::FirewallDriver for Nftables {
                 Cow::Borrowed(ISOLATION3CHAIN),
                 Cow::Owned(vec![get_jump_action(Cow::Borrowed(ISOLATION2CHAIN))]),
             ));
+        }
+
+        if network_setup.ingress_filter && !network_setup.internal {
+            if get_chain(&existing_rules, INGRESSCHAIN).is_none() {
+                add_ingress_filter_chain(&mut batch);
+            }
+            if get_matching_rules_in_chain(&existing_rules, ISOLATION1CHAIN, |rule| {
+                match_our_bridge(rule) && rule.comment.as_deref() == Some(INGRESS_FILTER_COMMENT)
+            })
+            .is_empty()
+            {
+                // The FORWARD chain accepts Netavark's published ports before
+                // isolation and evaluates per-subnet forwarding afterward.
+                batch.add(make_ingress_filter_jump(&network_setup.bridge_name));
+            }
         }
 
         // Internal networks without DNS need no host access at all, skip the
@@ -628,20 +652,7 @@ impl firewall::FirewallDriver for Nftables {
                         Cow::Borrowed(FORWARDCHAIN),
                         Cow::Owned(vec![
                             get_subnet_match(&subnet, "daddr", stmt::Operator::EQ),
-                            stmt::Statement::Match(stmt::Match {
-                                left: expr::Expression::Named(expr::NamedExpression::CT(
-                                    expr::CT {
-                                        key: Cow::Borrowed("state"),
-                                        family: None,
-                                        dir: None,
-                                    },
-                                )),
-                                right: expr::Expression::List(vec![
-                                    expr::Expression::String(Cow::Borrowed("established")),
-                                    expr::Expression::String(Cow::Borrowed("related")),
-                                ]),
-                                op: stmt::Operator::IN,
-                            }),
+                            get_established_related_match(),
                             stmt::Statement::Accept(None),
                         ]),
                     ));
@@ -1055,6 +1066,68 @@ fn get_dest_bridge_match(bridge: &str) -> stmt::Statement<'_> {
         })),
         right: expr::Expression::String(Cow::Borrowed(bridge)),
         op: stmt::Operator::EQ,
+    })
+}
+
+fn get_ct_match<'a>(key: &'a str, right: expr::Expression<'a>) -> stmt::Statement<'a> {
+    stmt::Statement::Match(stmt::Match {
+        left: expr::Expression::Named(expr::NamedExpression::CT(expr::CT {
+            key: Cow::Borrowed(key),
+            family: None,
+            dir: None,
+        })),
+        right,
+        op: stmt::Operator::IN,
+    })
+}
+
+fn get_established_related_match() -> stmt::Statement<'static> {
+    get_ct_match(
+        "state",
+        expr::Expression::List(vec![
+            expr::Expression::String(Cow::Borrowed("established")),
+            expr::Expression::String(Cow::Borrowed("related")),
+        ]),
+    )
+}
+
+fn add_ingress_filter_chain(batch: &mut Batch<'_>) {
+    let chain = Cow::Borrowed(INGRESSCHAIN);
+    batch.add(make_basic_chain(chain.clone()));
+    batch.add(make_rule(
+        chain.clone(),
+        Cow::Owned(vec![
+            get_established_related_match(),
+            stmt::Statement::Return(None),
+        ]),
+    ));
+    // Administrator-created DNAT rules run before the forwarding hook.
+    batch.add(make_rule(
+        chain.clone(),
+        Cow::Owned(vec![
+            get_ct_match("state", expr::Expression::String(Cow::Borrowed("new"))),
+            get_ct_match("status", expr::Expression::String(Cow::Borrowed("dnat"))),
+            stmt::Statement::Return(None),
+        ]),
+    ));
+    batch.add(make_rule(
+        chain,
+        Cow::Owned(vec![stmt::Statement::Drop(None)]),
+    ));
+}
+
+fn make_ingress_filter_jump(bridge: &str) -> schema::NfListObject<'_> {
+    schema::NfListObject::Rule(schema::Rule {
+        family: types::NfFamily::INet,
+        table: Cow::Borrowed(TABLENAME),
+        chain: Cow::Borrowed(ISOLATION1CHAIN),
+        comment: Some(Cow::Borrowed(INGRESS_FILTER_COMMENT)),
+        expr: Cow::Owned(vec![
+            get_dest_bridge_match(bridge),
+            get_bridge_match(bridge, expr::MetaKey::Iifname, stmt::Operator::NEQ),
+            get_jump_action(Cow::Borrowed(INGRESSCHAIN)),
+        ]),
+        ..schema::Rule::default()
     })
 }
 

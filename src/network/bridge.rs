@@ -37,9 +37,9 @@ use netlink_packet_route::{
 use super::{
     constants::{
         ISOLATE_OPTION_FALSE, ISOLATE_OPTION_STRICT, ISOLATE_OPTION_TRUE,
-        NO_CONTAINER_INTERFACE_ERROR, OPTION_HOST_INTERFACE_NAME, OPTION_ISOLATE, OPTION_METRIC,
-        OPTION_MODE, OPTION_MTU, OPTION_NO_DEFAULT_ROUTE, OPTION_OUTBOUND_ADDR4,
-        OPTION_OUTBOUND_ADDR6, OPTION_VLAN, OPTION_VRF, VALID_BRIDGE_OPTS,
+        NO_CONTAINER_INTERFACE_ERROR, OPTION_HOST_INTERFACE_NAME, OPTION_INGRESS_FILTER,
+        OPTION_ISOLATE, OPTION_METRIC, OPTION_MODE, OPTION_MTU, OPTION_NO_DEFAULT_ROUTE,
+        OPTION_OUTBOUND_ADDR4, OPTION_OUTBOUND_ADDR6, OPTION_VLAN, OPTION_VRF, VALID_BRIDGE_OPTS,
     },
     core_utils::{self, get_ipam_addresses, is_using_systemd, join_netns, parse_option, CoreUtils},
     driver::{self, DriverInfo},
@@ -76,6 +76,8 @@ struct InternalData {
     mtu: u32,
     /// if this network should be isolated from others
     isolate: IsolateOption,
+    /// whether this bridge filters unsolicited forwarded ingress
+    ingress_filter: bool,
     /// Route metric for any default routes added for the network
     metric: Option<u32>,
     /// Management mode of the bridge.
@@ -146,6 +148,11 @@ impl driver::NetworkDriver for Bridge<'_> {
         };
 
         let mode = get_bridge_mode_from_string(mode.as_deref())?;
+        if opts.ingress_filter && !self.info.firewall.supports_ingress_filter() {
+            return Err(NetavarkError::msg(
+                "ingress_filter requires the nftables firewall driver",
+            ));
+        }
 
         // Cannot chain both conditions with "&&"
         // until https://github.com/rust-lang/rust/issues/53667 is stable
@@ -171,6 +178,7 @@ impl driver::NetworkDriver for Bridge<'_> {
             ipam,
             mtu,
             isolate,
+            ingress_filter: opts.ingress_filter,
             metric: Some(metric),
             mode,
             no_default_route,
@@ -553,6 +561,7 @@ impl<'a> Bridge<'a> {
             network_id: self.info.network.id.clone(),
             network_hash_name: id_network_hash.clone(),
             isolation: isolate,
+            ingress_filter: self.data.as_ref().is_some_and(|data| data.ingress_filter),
             dns_port: self.info.dns_port,
             internal: self.info.network.internal,
             dns_enabled: self.info.network.dns_enabled,
@@ -1268,6 +1277,12 @@ pub fn parse_bridge_opts(
     let mode = parse_option(opts, OPTION_MODE)?;
     let mtu = parse_option(opts, OPTION_MTU)?;
     let isolate: IsolateOption = get_isolate_option(opts)?;
+    let ingress_filter = parse_option::<bool>(opts, OPTION_INGRESS_FILTER)?.unwrap_or(false);
+    if ingress_filter && mode.as_deref() == Some("unmanaged") {
+        return Err(NetavarkError::msg(
+            "ingress_filter requires a managed bridge",
+        ));
+    }
     let metric = parse_option(opts, OPTION_METRIC)?;
     let no_default_route = parse_option(opts, OPTION_NO_DEFAULT_ROUTE)?;
     let vrf = parse_option(opts, OPTION_VRF)?;
@@ -1281,6 +1296,7 @@ pub fn parse_bridge_opts(
         mode,
         mtu,
         isolate,
+        ingress_filter,
         metric,
         no_default_route,
         vrf,
@@ -1292,6 +1308,7 @@ pub struct BridgeOptions {
     pub mode: Option<String>,
     pub mtu: Option<u32>,
     pub isolate: IsolateOption,
+    pub ingress_filter: bool,
     pub metric: Option<u32>,
     pub no_default_route: Option<bool>,
     pub vrf: Option<String>,

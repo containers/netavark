@@ -271,6 +271,7 @@ mod tests {
             bridge_name: "bridge".to_string(),
             network_hash_name: "hash".to_string(),
             isolation: IsolateOption::Never,
+            ingress_filter: false,
             dns_port: 53,
             internal: false,
             dns_enabled: false,
